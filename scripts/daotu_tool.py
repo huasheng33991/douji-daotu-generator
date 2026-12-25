@@ -21,6 +21,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -492,6 +493,8 @@ def cmd_validate(args) -> int:
         return vals
 
     seen_eids = set()
+    cat_counts_by_gid: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    entry_count_by_gid: dict[str, int] = defaultdict(int)
     for idx, e in enumerate(entries):
         eid = str(e.get("id") or f"entries[{idx}]")
         if not isinstance(e, dict):
@@ -502,8 +505,11 @@ def cmd_validate(args) -> int:
         if eid in seen_eids:
             errors.append(f"entry id 重复: {eid}")
         seen_eids.add(eid)
-        if str(e.get("gid")) not in gids:
+        gid_str = str(e.get("gid"))
+        if gid_str not in gids:
             errors.append(f"{eid}: gid={e.get('gid')!r} 不在 groups")
+        else:
+            entry_count_by_gid[gid_str] += 1
         own = check_ids("own", e.get("own"), eid)
         enemy = check_ids("enemy", e.get("enemy"), eid)
         check_ids("own_ban", e.get("own_ban", []), eid, allow_empty=True)
@@ -522,9 +528,41 @@ def cmd_validate(args) -> int:
                     errors.append(f"{eid}: {key} 组首 {g[0]} 不在主阵容 {board} 中")
         if len(enemy) < 2:
             warnings.append(f"{eid}: enemy 少于 2 个式神，匹配器 jaccard>=0.4 很难命中（建议至少 2-3 个）")
-        if not str(e.get("note") or "").strip():
+        note_str = str(e.get("note") or "").strip()
+        if not note_str:
             warnings.append(f"{eid}: note 为空")
+        else:
+            segs = [s.strip() for s in re.split(r"\s*｜\s*|\s+\|\s+", note_str) if s.strip()]
+            if len(segs) < 2:
+                warnings.append(f"{eid}: note 缺少「分类｜…」前缀，客户端将无法归类筛选")
+            else:
+                cat = segs[0]
+                if gid_str in gids:
+                    cat_counts_by_gid[gid_str][cat] += 1
+                if re.match(r"^\d+[、.．)）\s]", cat) or len(cat) > 16:
+                    warnings.append(
+                        f"{eid}: 分类前缀 {cat!r} 含编号或过长（建议 2~12 字简洁大类，编号与细项放入第二段）"
+                    )
+
     print(f"groups={len(groups)} entries={len(entries)} app_dir={d}")
+    for g in groups:
+        if not isinstance(g, dict) or not g.get("id"):
+            continue
+        gid_str = str(g["id"])
+        total_g = entry_count_by_gid.get(gid_str, 0)
+        cats = cat_counts_by_gid.get(gid_str, {})
+        if cats:
+            sorted_cats = sorted(cats.items(), key=lambda kv: (-kv[1], kv[0]))
+            summary = ", ".join(f"{k}({v})" for k, v in sorted_cats)
+            print(f"categories[{gid_str}]: {summary}")
+        else:
+            print(f"categories[{gid_str}]: (无)")
+        reusable = [k for k, v in cats.items() if v >= 2]
+        if total_g >= 6 and len(reusable) < 2:
+            warnings.append(
+                f"group {gid_str}: 共 {total_g} 条但仅 {len(reusable)} 个可复用分类（≥2条），"
+                "客户端将难以聚合分类筛选，建议按对方ban分支或敌方大体系归并首段分类"
+            )
     for w in warnings:
         print("WARN:", w)
     for er in errors:
